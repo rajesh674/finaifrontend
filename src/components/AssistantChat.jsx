@@ -146,16 +146,16 @@ export default function AssistantChat({
   const [voiceStatus, setVoiceStatus] = useState("");
   const [voiceError, setVoiceError] = useState("");
   const [speakingMessage, setSpeakingMessage] = useState(null);
-  const [speechPlaybackUrl, setSpeechPlaybackUrl] = useState(null);
-  const [speechPlaybackMessage, setSpeechPlaybackMessage] = useState(null);
   const [copiedMessage, setCopiedMessage] = useState(null);
   const [actionError, setActionError] = useState("");
   const recorderRef = useRef(null);
   const streamRef = useRef(null);
   const audioChunksRef = useRef([]);
   const recordingTimerRef = useRef(null);
-  const audioRef = useRef(null);
-  const speechAudioUrlRef = useRef(null);
+  const audioContextRef = useRef(null);
+  const speechReaderRef = useRef(null);
+  const speechSourcesRef = useRef(new Set());
+  const speechScheduleTimeRef = useRef(0);
   const speechRequestRef = useRef(0);
   const composerRef = useRef(null);
   const chatEndRef = useRef(null);
@@ -329,18 +329,26 @@ export default function AssistantChat({
   }
 
   function clearSpeechAudio() {
-    const audio = audioRef.current;
-    audioRef.current = null;
-    if (audio) {
-      audio.onended = null;
-      audio.onerror = null;
-      audio.pause();
-      audio.removeAttribute("src");
-      audio.load();
+    const reader = speechReaderRef.current;
+    speechReaderRef.current = null;
+    if (reader) {
+      reader.cancel().catch(() => {});
     }
-    if (speechAudioUrlRef.current) {
-      URL.revokeObjectURL(speechAudioUrlRef.current);
-      speechAudioUrlRef.current = null;
+    speechSourcesRef.current.forEach((source) => {
+      source.onended = null;
+      try {
+        source.stop();
+      } catch {
+        // A scheduled source may have already stopped.
+      }
+    });
+    speechSourcesRef.current.clear();
+    const audioContext = audioContextRef.current;
+    audioContextRef.current = null;
+    if (audioContext && audioContext.state !== "closed") {
+      audioContext.close().catch((error) => {
+        console.error("Could not close speech audio context:", error);
+      });
     }
   }
 
@@ -348,8 +356,7 @@ export default function AssistantChat({
     speechRequestRef.current += 1;
     clearSpeechAudio();
     setSpeakingMessage(null);
-    setSpeechPlaybackUrl(null);
-    setSpeechPlaybackMessage(null);
+    setVoiceStatus("");
   }
 
   async function toggleSpeechOutput(messageId, content) {
@@ -367,77 +374,144 @@ export default function AssistantChat({
     stopSpeechOutput();
     const requestId = ++speechRequestRef.current;
     setVoiceError("");
+    setVoiceStatus("Connecting to speech service…");
     setSpeakingMessage(messageId);
+
+    const AudioContext = window.AudioContext || window.webkitAudioContext;
+    if (!AudioContext) {
+      setSpeakingMessage(null);
+      setVoiceStatus("");
+      setVoiceError("This browser does not support streamed audio playback.");
+      return;
+    }
+
+    const audioContext = new AudioContext();
+    audioContextRef.current = audioContext;
+    speechScheduleTimeRef.current = audioContext.currentTime;
+    const resumePromise =
+      audioContext.state === "suspended"
+        ? audioContext.resume()
+        : Promise.resolve();
+
     try {
-      const response = await api.post(
-        "/chat/synthesize",
-        { text },
-        { responseType: "blob", timeout: 60000 },
-      );
+      const response = await fetch(api.getUri({ url: "/chat/synthesize" }), {
+        method: "POST",
+        credentials: "include",
+        headers: {
+          Accept: "audio/L16",
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ text }),
+      });
+      if (!response.ok) {
+        let detail = `Speech generation failed (${response.status}).`;
+        try {
+          const errorPayload = await response.json();
+          if (typeof errorPayload.detail === "string") {
+            detail = errorPayload.detail;
+          }
+        } catch {
+          // Keep the HTTP status message when the response is not JSON.
+        }
+        throw new Error(detail);
+      }
+      if (!response.body) {
+        throw new Error("This browser cannot receive streamed speech audio.");
+      }
+      await resumePromise;
       if (requestId !== speechRequestRef.current) return;
 
-      const audioUrl = URL.createObjectURL(response.data);
-      speechAudioUrlRef.current = audioUrl;
-      const audio = new window.Audio(audioUrl);
-      audioRef.current = audio;
-      audio.onended = () => {
-        if (requestId !== speechRequestRef.current) return;
-        clearSpeechAudio();
-        setSpeakingMessage(null);
+      const reader = response.body.getReader();
+      speechReaderRef.current = reader;
+      let pendingByte = null;
+      let hasAudio = false;
+      let streamEnded = false;
+      const finishPlayback = () => {
+        if (
+          streamEnded &&
+          speechSourcesRef.current.size === 0 &&
+          requestId === speechRequestRef.current
+        ) {
+          audioContextRef.current = null;
+          audioContext.close().catch((error) => {
+            console.error("Could not close speech audio context:", error);
+          });
+          setSpeakingMessage(null);
+          setVoiceStatus("");
+        }
       };
-      audio.onerror = () => {
-        if (requestId !== speechRequestRef.current) return;
-        clearSpeechAudio();
-        setSpeakingMessage(null);
-        setSpeechPlaybackUrl(null);
-        setSpeechPlaybackMessage(null);
-        setVoiceError("Could not play the generated speech audio.");
-      };
-      await audio.play();
+
+      while (requestId === speechRequestRef.current) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!value?.length) continue;
+
+        const chunk = new Uint8Array(
+          value.length + (pendingByte === null ? 0 : 1),
+        );
+        let offset = 0;
+        if (pendingByte !== null) {
+          chunk[0] = pendingByte;
+          pendingByte = null;
+          offset = 1;
+        }
+        chunk.set(value, offset);
+        const usableLength = chunk.length - (chunk.length % 2);
+        if (usableLength === 0) {
+          pendingByte = chunk[0];
+          continue;
+        }
+        if (usableLength < chunk.length) pendingByte = chunk[usableLength];
+
+        const frameCount = usableLength / 2;
+        const audioBuffer = audioContext.createBuffer(1, frameCount, 24000);
+        const samples = audioBuffer.getChannelData(0);
+        const data = new DataView(chunk.buffer, chunk.byteOffset, usableLength);
+        for (let frame = 0; frame < frameCount; frame += 1) {
+          samples[frame] = data.getInt16(frame * 2, true) / 32768;
+        }
+
+        const source = audioContext.createBufferSource();
+        source.buffer = audioBuffer;
+        source.connect(audioContext.destination);
+        source.onended = () => {
+          speechSourcesRef.current.delete(source);
+          finishPlayback();
+        };
+        speechSourcesRef.current.add(source);
+        const startTime = Math.max(
+          speechScheduleTimeRef.current,
+          audioContext.currentTime + 0.01,
+        );
+        source.start(startTime);
+        speechScheduleTimeRef.current =
+          startTime + audioBuffer.duration;
+        if (!hasAudio) {
+          hasAudio = true;
+          setVoiceStatus("Speaking response…");
+        }
+      }
+
+      if (pendingByte !== null) {
+        throw new Error("The generated speech audio stream was incomplete.");
+      }
+      if (!hasAudio) {
+        throw new Error("Speech generation returned no audio.");
+      }
+      if (speechReaderRef.current === reader) {
+        speechReaderRef.current = null;
+      }
+      reader.releaseLock();
+      streamEnded = true;
+      finishPlayback();
     } catch (error) {
       if (requestId !== speechRequestRef.current) return;
       console.error("Could not read FinAI response aloud:", error);
-      setSpeakingMessage(null);
-
-      if (
-        error.name === "NotAllowedError" &&
-        speechAudioUrlRef.current
-      ) {
-        const audio = audioRef.current;
-        if (audio) {
-          audio.onended = null;
-          audio.onerror = null;
-          audio.pause();
-          audioRef.current = null;
-        }
-        setSpeechPlaybackUrl(speechAudioUrlRef.current);
-        setSpeechPlaybackMessage(messageId);
-        setVoiceError(
-          "Your browser blocked automatic playback. Use the audio player below the response to listen.",
-        );
-        return;
-      }
-
       clearSpeechAudio();
-      let detail = error.response?.data?.detail;
-      if (error.response?.data instanceof Blob) {
-        try {
-          const errorPayload = JSON.parse(await error.response.data.text());
-          detail = errorPayload.detail;
-        } catch {
-          detail = undefined;
-        }
-      }
-      const message =
-        typeof detail === "string" && detail
-          ? detail
-          : error.code === "ECONNABORTED"
-            ? "Speech generation timed out. Please try again."
-            : !error.response
-              ? "Could not reach FinAI. Check your connection and try again."
-              : error.message;
+      setSpeakingMessage(null);
+      setVoiceStatus("");
       setVoiceError(
-        message || "Speech generation is temporarily unavailable. Please try again.",
+        error.message || "Speech generation is temporarily unavailable.",
       );
     }
   }
@@ -676,28 +750,6 @@ export default function AssistantChat({
                       </div>
                     )}
                   </div>
-                  {speechPlaybackMessage === (message.id ?? index) && (
-                    <audio
-                      className="ai-speech-fallback"
-                      controls
-                      src={speechPlaybackUrl}
-                      aria-label="Play generated FinAI response audio"
-                      onPlay={() => setVoiceError("")}
-                      onEnded={() => {
-                        clearSpeechAudio();
-                        setSpeechPlaybackUrl(null);
-                        setSpeechPlaybackMessage(null);
-                      }}
-                      onError={() => {
-                        clearSpeechAudio();
-                        setSpeechPlaybackUrl(null);
-                        setSpeechPlaybackMessage(null);
-                        setVoiceError(
-                          "The generated audio could not be played by this browser.",
-                        );
-                      }}
-                    />
-                  )}
                   {isAssistant && typeof content === "object" ? (
                     <>
                       {content.highest_spending_category && (
