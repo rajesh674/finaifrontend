@@ -65,60 +65,6 @@ function getAssistantSpeech(content) {
     .join(" ");
 }
 
-function findFemaleSpeechVoice() {
-  if (
-    typeof window === "undefined" ||
-    !window.speechSynthesis ||
-    typeof window.speechSynthesis.getVoices !== "function"
-  ) {
-    return null;
-  }
-
-  const voices = window.speechSynthesis.getVoices();
-  if (!voices.length) return null;
-
-  const femaleVoiceNames =
-    /\b(female|aria|jenny|sonia|hazel|serena|samantha|victoria|karen|susan|zira|tessa|veena|eva|salli|kimberly|joanna|kendra|ivy|maya|raveena|ravi|nicole|moira|emma|ava|alice|amelia|julia|nora|mona|kate|kate|heera|rhea|siri|seema|priya|ananya|sindhu)\b/i;
-  const maleVoiceNames =
-    /\b(male|david|mark|george|ryan|daniel|daniel|james|liam|brian|christopher|alex|tom|thomas|arthur|guy|james|richard|lee|matthew|ravi)\b/i;
-
-  const englishVoices = voices.filter((voice) =>
-    /^en([-_]|$)/i.test(voice.lang || ""),
-  );
-  const candidates = englishVoices.length ? englishVoices : voices;
-  const femaleCandidates = candidates.filter((voice) =>
-    femaleVoiceNames.test(`${voice.name} ${voice.voiceURI}`) &&
-    !maleVoiceNames.test(`${voice.name} ${voice.voiceURI}`),
-  );
-
-  if (femaleCandidates.length) {
-    return (
-      femaleCandidates.find((voice) => /^en-IN/i.test(voice.lang || "")) ||
-      femaleCandidates.find((voice) => /^en-GB/i.test(voice.lang || "")) ||
-      femaleCandidates.find((voice) => /^en-US/i.test(voice.lang || "")) ||
-      femaleCandidates[0]
-    );
-  }
-
-  const femaleFallbackCandidates = candidates.filter(
-    (voice) =>
-      !maleVoiceNames.test(`${voice.name} ${voice.voiceURI}`),
-  );
-  const femaleFallback =
-    femaleFallbackCandidates.find((voice) => /^en-IN/i.test(voice.lang || "")) ||
-    femaleFallbackCandidates.find((voice) => /^en-GB/i.test(voice.lang || "")) ||
-    femaleFallbackCandidates.find((voice) => /^en-US/i.test(voice.lang || "")) ||
-    femaleFallbackCandidates[0];
-
-  return (
-    femaleFallback ||
-    candidates.find((voice) => /^en-IN/i.test(voice.lang || "")) ||
-    candidates.find((voice) => /^en-GB/i.test(voice.lang || "")) ||
-    candidates.find((voice) => /^en-US/i.test(voice.lang || "")) ||
-    candidates[0]
-  );
-}
-
 async function convertWebmToWav(blob) {
   const AudioContext = window.AudioContext || window.webkitAudioContext;
   if (!AudioContext) {
@@ -206,8 +152,9 @@ export default function AssistantChat({
   const streamRef = useRef(null);
   const audioChunksRef = useRef([]);
   const recordingTimerRef = useRef(null);
-  const utteranceRef = useRef(null);
-  const femaleVoiceRef = useRef(null);
+  const audioRef = useRef(null);
+  const speechAudioUrlRef = useRef(null);
+  const speechRequestRef = useRef(0);
   const composerRef = useRef(null);
   const chatEndRef = useRef(null);
   const recordingSupported =
@@ -216,9 +163,7 @@ export default function AssistantChat({
     typeof navigator !== "undefined" &&
     Boolean(navigator.mediaDevices?.getUserMedia);
   const speechOutputSupported =
-    typeof window !== "undefined" &&
-    Boolean(window.speechSynthesis) &&
-    typeof window.SpeechSynthesisUtterance !== "undefined";
+    typeof window !== "undefined" && typeof window.Audio === "function";
 
   useEffect(
     () => () => {
@@ -228,34 +173,11 @@ export default function AssistantChat({
         recorderRef.current.stop();
       }
       streamRef.current?.getTracks().forEach((track) => track.stop());
-      if (typeof window !== "undefined" && window.speechSynthesis) {
-        utteranceRef.current = null;
-        window.speechSynthesis.cancel();
-      }
+      speechRequestRef.current += 1;
+      clearSpeechAudio();
     },
     [],
   );
-
-  useEffect(() => {
-    if (!window.speechSynthesis) return undefined;
-
-    const loadFemaleVoice = () => {
-      femaleVoiceRef.current = findFemaleSpeechVoice();
-    };
-
-    loadFemaleVoice();
-    window.speechSynthesis.addEventListener?.(
-      "voiceschanged",
-      loadFemaleVoice,
-    );
-
-    return () => {
-      window.speechSynthesis.removeEventListener?.(
-        "voiceschanged",
-        loadFemaleVoice,
-      );
-    };
-  }, []);
 
   useEffect(() => {
     chatEndRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
@@ -404,11 +326,31 @@ export default function AssistantChat({
     }
   }
 
-  function toggleSpeechOutput(messageId, content) {
+  function clearSpeechAudio() {
+    const audio = audioRef.current;
+    audioRef.current = null;
+    if (audio) {
+      audio.onended = null;
+      audio.onerror = null;
+      audio.pause();
+      audio.removeAttribute("src");
+      audio.load();
+    }
+    if (speechAudioUrlRef.current) {
+      URL.revokeObjectURL(speechAudioUrlRef.current);
+      speechAudioUrlRef.current = null;
+    }
+  }
+
+  function stopSpeechOutput() {
+    speechRequestRef.current += 1;
+    clearSpeechAudio();
+    setSpeakingMessage(null);
+  }
+
+  async function toggleSpeechOutput(messageId, content) {
     if (speakingMessage === messageId) {
-      utteranceRef.current = null;
-      window.speechSynthesis.cancel();
-      setSpeakingMessage(null);
+      stopSpeechOutput();
       return;
     }
 
@@ -418,34 +360,53 @@ export default function AssistantChat({
       return;
     }
 
-    utteranceRef.current = null;
-    window.speechSynthesis.cancel();
-    const utterance = new window.SpeechSynthesisUtterance(text);
-    utterance.lang = "en-IN";
-    const femaleVoice =
-      femaleVoiceRef.current || findFemaleSpeechVoice();
-    if (femaleVoice) {
-      utterance.voice = femaleVoice;
-      utterance.lang = femaleVoice.lang || "en-IN";
-    }
-    utterance.pitch = 1.12;
-    utterance.rate = 0.95;
-    utterance.volume = 1;
-    utterance.onend = () => {
-      if (utteranceRef.current !== utterance) return;
-      utteranceRef.current = null;
-      setSpeakingMessage(null);
-    };
-    utterance.onerror = (event) => {
-      if (utteranceRef.current !== utterance) return;
-      utteranceRef.current = null;
-      setSpeakingMessage(null);
-      setVoiceError(`Read aloud failed (${event.error}).`);
-    };
+    stopSpeechOutput();
+    const requestId = ++speechRequestRef.current;
     setVoiceError("");
-    utteranceRef.current = utterance;
     setSpeakingMessage(messageId);
-    window.speechSynthesis.speak(utterance);
+    try {
+      const response = await api.post(
+        "/chat/synthesize",
+        { text },
+        { responseType: "blob", timeout: 60000 },
+      );
+      if (requestId !== speechRequestRef.current) return;
+
+      const audioUrl = URL.createObjectURL(response.data);
+      speechAudioUrlRef.current = audioUrl;
+      const audio = new window.Audio(audioUrl);
+      audioRef.current = audio;
+      audio.onended = () => {
+        if (requestId !== speechRequestRef.current) return;
+        clearSpeechAudio();
+        setSpeakingMessage(null);
+      };
+      audio.onerror = () => {
+        if (requestId !== speechRequestRef.current) return;
+        clearSpeechAudio();
+        setSpeakingMessage(null);
+        setVoiceError("Could not play the generated speech audio.");
+      };
+      await audio.play();
+    } catch (error) {
+      if (requestId !== speechRequestRef.current) return;
+      console.error("Could not read FinAI response aloud:", error);
+      clearSpeechAudio();
+      setSpeakingMessage(null);
+      let detail = error.response?.data?.detail;
+      if (error.response?.data instanceof Blob) {
+        try {
+          const errorPayload = JSON.parse(await error.response.data.text());
+          detail = errorPayload.detail;
+        } catch {
+          detail = undefined;
+        }
+      }
+      setVoiceError(
+        (typeof detail === "string" && detail) ||
+          "Speech generation is temporarily unavailable. Please try again.",
+      );
+    }
   }
 
   function handleComposerKeyDown(event) {
