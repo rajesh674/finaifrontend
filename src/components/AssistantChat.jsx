@@ -146,6 +146,8 @@ export default function AssistantChat({
   const [voiceStatus, setVoiceStatus] = useState("");
   const [voiceError, setVoiceError] = useState("");
   const [speakingMessage, setSpeakingMessage] = useState(null);
+  const [speechPlaybackUrl, setSpeechPlaybackUrl] = useState(null);
+  const [speechPlaybackMessage, setSpeechPlaybackMessage] = useState(null);
   const [copiedMessage, setCopiedMessage] = useState(null);
   const [actionError, setActionError] = useState("");
   const recorderRef = useRef(null);
@@ -346,6 +348,8 @@ export default function AssistantChat({
     speechRequestRef.current += 1;
     clearSpeechAudio();
     setSpeakingMessage(null);
+    setSpeechPlaybackUrl(null);
+    setSpeechPlaybackMessage(null);
   }
 
   async function toggleSpeechOutput(messageId, content) {
@@ -385,14 +389,36 @@ export default function AssistantChat({
         if (requestId !== speechRequestRef.current) return;
         clearSpeechAudio();
         setSpeakingMessage(null);
+        setSpeechPlaybackUrl(null);
+        setSpeechPlaybackMessage(null);
         setVoiceError("Could not play the generated speech audio.");
       };
       await audio.play();
     } catch (error) {
       if (requestId !== speechRequestRef.current) return;
       console.error("Could not read FinAI response aloud:", error);
-      clearSpeechAudio();
       setSpeakingMessage(null);
+
+      if (
+        error.name === "NotAllowedError" &&
+        speechAudioUrlRef.current
+      ) {
+        const audio = audioRef.current;
+        if (audio) {
+          audio.onended = null;
+          audio.onerror = null;
+          audio.pause();
+          audioRef.current = null;
+        }
+        setSpeechPlaybackUrl(speechAudioUrlRef.current);
+        setSpeechPlaybackMessage(messageId);
+        setVoiceError(
+          "Your browser blocked automatic playback. Use the audio player below the response to listen.",
+        );
+        return;
+      }
+
+      clearSpeechAudio();
       let detail = error.response?.data?.detail;
       if (error.response?.data instanceof Blob) {
         try {
@@ -402,9 +428,16 @@ export default function AssistantChat({
           detail = undefined;
         }
       }
+      const message =
+        typeof detail === "string" && detail
+          ? detail
+          : error.code === "ECONNABORTED"
+            ? "Speech generation timed out. Please try again."
+            : !error.response
+              ? "Could not reach FinAI. Check your connection and try again."
+              : error.message;
       setVoiceError(
-        (typeof detail === "string" && detail) ||
-          "Speech generation is temporarily unavailable. Please try again.",
+        message || "Speech generation is temporarily unavailable. Please try again.",
       );
     }
   }
@@ -643,6 +676,28 @@ export default function AssistantChat({
                       </div>
                     )}
                   </div>
+                  {speechPlaybackMessage === (message.id ?? index) && (
+                    <audio
+                      className="ai-speech-fallback"
+                      controls
+                      src={speechPlaybackUrl}
+                      aria-label="Play generated FinAI response audio"
+                      onPlay={() => setVoiceError("")}
+                      onEnded={() => {
+                        clearSpeechAudio();
+                        setSpeechPlaybackUrl(null);
+                        setSpeechPlaybackMessage(null);
+                      }}
+                      onError={() => {
+                        clearSpeechAudio();
+                        setSpeechPlaybackUrl(null);
+                        setSpeechPlaybackMessage(null);
+                        setVoiceError(
+                          "The generated audio could not be played by this browser.",
+                        );
+                      }}
+                    />
+                  )}
                   {isAssistant && typeof content === "object" ? (
                     <>
                       {content.highest_spending_category && (

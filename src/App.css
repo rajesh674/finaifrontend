@@ -2869,6 +2869,13 @@ button:disabled {
   font-size: 10px;
 }
 
+.ai-speech-fallback {
+  display: block;
+  width: min(100%, 360px);
+  height: 40px;
+  margin: 8px 0;
+}
+
 @keyframes voice-pulse {
   50% {
     box-shadow: 0 0 0 4px #b94c3c20;
