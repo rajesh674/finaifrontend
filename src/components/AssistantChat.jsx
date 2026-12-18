@@ -146,6 +146,7 @@ export default function AssistantChat({
   const [voiceStatus, setVoiceStatus] = useState("");
   const [voiceError, setVoiceError] = useState("");
   const [speakingMessage, setSpeakingMessage] = useState(null);
+  const [pendingSpeechMessage, setPendingSpeechMessage] = useState(null);
   const [copiedMessage, setCopiedMessage] = useState(null);
   const [actionError, setActionError] = useState("");
   const recorderRef = useRef(null);
@@ -356,6 +357,7 @@ export default function AssistantChat({
     speechRequestRef.current += 1;
     clearSpeechAudio();
     setSpeakingMessage(null);
+    setPendingSpeechMessage(null);
     setVoiceStatus("");
   }
 
@@ -376,10 +378,12 @@ export default function AssistantChat({
     setVoiceError("");
     setVoiceStatus("Connecting to speech service…");
     setSpeakingMessage(messageId);
+    setPendingSpeechMessage(messageId);
 
     const AudioContext = window.AudioContext || window.webkitAudioContext;
     if (!AudioContext) {
       setSpeakingMessage(null);
+      setPendingSpeechMessage(null);
       setVoiceStatus("");
       setVoiceError("This browser does not support streamed audio playback.");
       return;
@@ -437,6 +441,7 @@ export default function AssistantChat({
             console.error("Could not close speech audio context:", error);
           });
           setSpeakingMessage(null);
+          setPendingSpeechMessage(null);
           setVoiceStatus("");
         }
       };
@@ -488,6 +493,7 @@ export default function AssistantChat({
           startTime + audioBuffer.duration;
         if (!hasAudio) {
           hasAudio = true;
+          setPendingSpeechMessage(null);
           setVoiceStatus("Speaking response…");
         }
       }
@@ -509,6 +515,7 @@ export default function AssistantChat({
       console.error("Could not read FinAI response aloud:", error);
       clearSpeechAudio();
       setSpeakingMessage(null);
+      setPendingSpeechMessage(null);
       setVoiceStatus("");
       setVoiceError(
         error.message || "Speech generation is temporarily unavailable.",
@@ -711,19 +718,30 @@ export default function AssistantChat({
                               toggleSpeechOutput(message.id ?? index, content)
                             }
                             aria-label={
-                              speakingMessage === (message.id ?? index)
-                                ? "Stop reading response aloud"
-                                : "Read response aloud"
+                              pendingSpeechMessage === (message.id ?? index)
+                                ? "Cancel speech generation"
+                                : speakingMessage === (message.id ?? index)
+                                  ? "Stop reading response aloud"
+                                  : "Read response aloud"
                             }
+                            aria-live="polite"
                           >
-                            {speakingMessage === (message.id ?? index) ? (
+                            {pendingSpeechMessage === (message.id ?? index) ? (
+                              <LoaderCircle
+                                size={15}
+                                className="spin"
+                                aria-hidden="true"
+                              />
+                            ) : speakingMessage === (message.id ?? index) ? (
                               <VolumeX size={15} aria-hidden="true" />
                             ) : (
                               <Volume2 size={15} aria-hidden="true" />
                             )}
-                            {speakingMessage === (message.id ?? index)
-                              ? "Stop"
-                              : "Read aloud"}
+                            {pendingSpeechMessage === (message.id ?? index)
+                              ? "Preparing…"
+                              : speakingMessage === (message.id ?? index)
+                                ? "Stop"
+                                : "Read aloud"}
                           </button>
                         )}
                         <button
